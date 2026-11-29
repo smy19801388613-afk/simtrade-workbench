@@ -18,6 +18,9 @@
 !/tests/test_account_memory.py
 !/tests/test_remembered_login.py
 !/tests/test_terminal_memory.py
+!/tests/test_promotion_flow.py
+!/tests/test_promotion_ads.py
+!/tests/test_bulk_mail.py
 !/tests/test_products.py
 !/tests/test_partner_rotation.py
 !/tests/test_partner_history.py

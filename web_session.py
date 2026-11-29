@@ -52,6 +52,7 @@ class DesktopSession:
 
     def clear(self):
         self.platform = self.ask = self.task = self.preview = None
+        self.promotion_plan = None
         self.model_key = ""
         self.model_name = ""
         self.model_revision = object()
@@ -106,7 +107,8 @@ class DesktopSession:
         with self.lock:
             self.task["message"] = str(line)
             self.task["logs"].append(str(line))
-            del self.task["logs"][:-180]
+            limit = max(180,self.task["total"]+2) if self.task["kind"].startswith("promotion-") else 180
+            del self.task["logs"][:-limit]
         if sys.stdout and sys.stdout.isatty():
             print(line,flush=True)
 
@@ -248,6 +250,8 @@ class DesktopSession:
                 self.run("login",len(ids)*3,login)
                 return
             if not self.platform: raise ValueError("请先连接学校账号。")
+            if path in ("promotion-catalog","promotion-contacts","promotion-preview","promotion-run","read-unread"):
+                return self.promotion_action(path,body)
             if path=="logout":
                 self.clear()
             elif path=="refresh":
@@ -279,6 +283,54 @@ class DesktopSession:
                 self.run("resume",1,lambda:self.execute(folders))
             else:
                 raise ValueError("未知操作。")
+
+    def promotion_action(self, path, body):
+        import promotion
+        platform = self.platform
+        account, role = body.get("account"), body.get("role")
+        def report(done, message):
+            with self.lock:
+                self.task["done"] = done
+                self.log(message)
+        if path == "promotion-run":
+            plan = self.promotion_plan
+            if not plan or plan["id"] != body.get("id"):
+                raise ValueError("推广预览已变更，请重新预览。")
+            self.promotion_plan = None
+            self.run("promotion-"+plan["kind"], len(plan["items"]),
+                     lambda: promotion.execute(platform,self.data,plan,report))
+            return
+        if path == "read-unread" and body.get("all") is True:
+            scopes = [(a,r) for a in self.accounts for r in LABEL]
+        else:
+            if account not in self.accounts or not isinstance(role,str) or role not in LABEL:
+                raise ValueError("请选择已连接的账号和角色。")
+            scopes = [(account,role)]
+        if path == "read-unread":
+            self.run("read-unread",len(scopes),lambda: promotion.read_mailboxes(platform,scopes,LABEL,report))
+            return
+        try:
+            if path == "promotion-contacts":
+                selected = body.get("recipient_role","importer")
+                if not isinstance(selected,str) or selected not in LABEL:
+                    raise ValueError("请选择收件人角色。")
+                addresses = []
+                for other in self.accounts:
+                    if (other,selected) == (account,role):
+                        continue
+                    address = platform.profile(other,selected).get("txtB0327","").strip()
+                    if not re.fullmatch(r"[\w.\-]+@simtrade",address,re.I|re.ASCII):
+                        raise ValueError(f"{other} 的{LABEL[selected]}资料缺少有效的站内邮箱。")
+                    if address not in addresses:
+                        addresses.append(address)
+                return {"recipients":addresses}
+            if path == "promotion-catalog":
+                return {"products":promotion.ad_catalog(platform,account,role)}
+            self.promotion_plan = None
+            self.promotion_plan = promotion.prepare(platform,account,role,body)
+            return promotion.preview(self.promotion_plan)
+        except (RuntimeError, OSError) as exc:
+            raise ValueError(str(exc)) from exc
 
     def prepare(self, body):
         count = whole_number(body.get("count",1),1,100,"订单数")

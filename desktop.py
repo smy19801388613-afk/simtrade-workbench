@@ -69,7 +69,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.respond(403,{"error":"页面连接已过期，请刷新本机工作台。"})
         if self.headers.get_content_type()!="application/json":
             return self.respond(415,{"error":"请发送 JSON。"})
-        if self.path not in {"/api/"+p for p in ("login","logout","remembered-accounts","forget-accounts","refresh","model","preview","start","resume","chat","chat-action")}:
+        if self.path not in {"/api/"+p for p in ("login","logout","remembered-accounts","forget-accounts","refresh","model","preview","start","resume","chat","chat-action",
+                                                  "promotion-catalog","promotion-contacts","promotion-preview","promotion-run","read-unread")}:
             return self.respond(404,{"error":"找不到操作。"})
         try:
             length=int(self.headers.get("Content-Length","0"))

@@ -19,7 +19,7 @@ from live_recovery import inspect_exception
 from model_provider import DEEPSEEK_BASE, DEEPSEEK_MODEL, ask_model, verify_connection
 from trade_modes import AUTOMATIC_PAIRS, observed_history, partner_history, pick_route
 
-VERSION = "1.3.3"
+VERSION = "1.4.1"
 LABEL={"exporter":"出口商","importer":"进口商","factory":"工厂"}
 STAGES={"quoted":"待执行报价","contracted":"外贸合同已确认","supplied":"国内已交货","shipped":"已装运交单","completed":"已结案"}
 
@@ -251,7 +251,7 @@ def console(platform,ids,data):
     ask=None
     while True:
         print("\n1 角色余额与等级  2 自动外贸  3 存档与续办  4 独立国内采购\n"
-              "5 读站内来信    6 发结案函  7 可选模型 API  0 退出")
+              "5 读站内来信    6 发结案函  7 可选模型 API  8 推广与邮件  0 退出")
         try:
             opt=input("选择：").strip()
             if opt=="0":return
@@ -283,6 +283,7 @@ def console(platform,ids,data):
                 if input("输入 发送 确认：").strip()=="发送":
                     with run_lock(data):print(send_closing(platform,j,d)["status"])
             elif opt=="7":ask=api_settings()
+            elif opt=="8":promotion_menu(platform,ids,data)
             else:print("请输入菜单编号。")
         except (EOFError,KeyboardInterrupt):
             print("\n已退出。本地存档可继续使用。");return
@@ -295,6 +296,35 @@ def school_address(data):
     except (OSError,UnicodeError):
         saved=""
     return saved or DEFAULT_SCHOOL_URL
+
+
+def promotion_menu(platform,ids,data):
+    import promotion
+    mode = choose([("发布商品广告","ads"),("群发推销邮件","mail"),("读取未读邮件","read")],"操作")
+    report = lambda done,message: print(message)
+    if mode == "read" and input("读取全部已连接账号的三角色邮箱？[Y/n] ").strip().lower() in ("","y"):
+        promotion.read_mailboxes(platform,[(a,r) for a in ids for r in LABEL],LABEL,report)
+        return
+    account = choose([(a,a) for a in ids],"账号")
+    role = choose([(v,k) for k,v in LABEL.items()],"角色")
+    if mode == "read":
+        promotion.read_mailboxes(platform,[(account,role)],LABEL,report)
+        return
+    form = {"kind":mode}
+    if mode == "ads":
+        form["count"] = integer("发布条数",1,1,1000)
+        form["products"] = input("商品货号（空格分隔，回车从学校全部商品选取）：").split()
+        print("标题和正文可留空，工作台将生成商品广告。")
+    else:
+        form["recipients"] = input("收件人站内邮箱（逗号或空格分隔）：")
+    form["subject"] = input("标题：")
+    form["body"] = input("正文：")
+    plan = promotion.prepare(platform,account,role,form)
+    for i,item in enumerate(plan["items"],1):
+        print(f"{i}. {item['target']} · {item['subject']}\n{item['body']}")
+    if plan["cost"]:print(plan["cost"])
+    if input("确认上述内容，输入 确认 办理：").strip()=="确认":
+        promotion.execute(platform,data,plan,report)
 
 
 def default_data():

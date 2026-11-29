@@ -6,6 +6,7 @@ const roleName = {exporter:'出口商', importer:'进口商', factory:'工厂'};
 const stages = {quoted:'待执行报价',contracted:'外贸合同已确认',supplied:'国内已交货',shipped:'已发运交单',completed:'已结案'};
 const pages = {overview:['交易总览','查看角色余额、等级和学校平台的业务待办。'],trade:['新建交易','先测算各角色的预计利润和现金占用，再提交整批订单。'],archive:['合同存档','查看本机保存的合同，继续办理中断的交易。'],settings:['连接设置','管理本次学校账号会话和可选模型服务。']};
 const pageId = () => Object.hasOwn(pages, location.hash.slice(1)) ? location.hash.slice(1) : 'overview';
+pages.promotion=['推广与邮件','选择学校账号和角色，批量发布商品广告、发送推销邮件或读取未读邮件。'];
 const chip = (val, style='gray') => '<span class="tag '+style+'">'+esc(val)+'</span>';
 const money = (n) => n === null || n === undefined || n === '' || !Number.isFinite(Number(n)) ? '—' : Number(n).toLocaleString('zh-CN',{minimumFractionDigits:2,maximumFractionDigits:2});
 const num = (n) => Number.isFinite(Number(n)) ? Number(n).toLocaleString('zh-CN') : '—';
@@ -146,6 +147,7 @@ function skeleton(){
   if(page==='settings')return settingsForm();
   if(!state.accounts?.length)return loginView()+'<div id="live-data" class="space"></div>';
   if(page==='trade')return tradeForm()+'<div id="live-data" class="space"></div>';
+  if(page==='promotion')return workbenchPromotions.form(state.accounts);
   return '<div id="live-data"></div>';
 }
 function render(){
@@ -161,6 +163,7 @@ function render(){
       setMemoryNotice(login,state.remembered_accounts||[],state.remember_error);
     }
     if(byId('quote')){planFields();routeHint();fillPortChoices(byId('port-choices'));}
+    if(byId('promotion-workspace'))workbenchPromotions.mount(byId('promotion-workspace'));
   }
   const dynamic=byId('live-data');
   if(dynamic){
@@ -185,7 +188,7 @@ function dynamicView(){
 }
 function renderTask(){
   const host=byId('task-status'),t=state.task;
-  const owner={start:'trade',preview:'trade',resume:'archive'}[t?.kind];
+  const owner={start:'trade',preview:'trade',resume:'archive','promotion-ads':'promotion','promotion-mail':'promotion','read-unread':'promotion'}[t?.kind];
   const hidden=!t||(['refresh','login'].includes(t.kind)&&t.status!=='error'&&state.accounts?.length)
     ||(t.status==='done'&&['login','refresh','preview'].includes(t.kind))
     ||(owner && owner!==page && t.status!=='error');
@@ -193,7 +196,7 @@ function renderTask(){
   if(signature===taskSignature)return;
   taskSignature=signature;
   if(hidden){host.replaceChildren();return;}
-  const kinds={login:'连接账号',refresh:'同步资料',preview:'生成报价',start:'执行交易',resume:'续办合同'};
+  const kinds={login:'连接账号',refresh:'同步资料',preview:'生成报价',start:'执行交易',resume:'续办合同','promotion-ads':'发布商品广告','promotion-mail':'群发推销邮件','read-unread':'读取未读邮件'};
   const label=kinds[t.kind]||'工作台任务';
   const done=t.status==='done',error=t.status==='error';
   const wasOpen=host.querySelector('details')?.open;

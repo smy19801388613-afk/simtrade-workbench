@@ -1,10 +1,10 @@
-"""Student mailbox navigation and an opt-in post-settlement confirmation."""
+"""Student mailboxes, promotional correspondence and post-settlement confirmations."""
 from decimal import Decimal
 from html import escape, unescape
 from html.parser import HTMLParser
 from pathlib import Path
 import re
-from urllib.parse import parse_qs, urljoin, urlsplit
+from urllib.parse import parse_qs, unquote_to_bytes, urljoin, urlsplit
 
 from live_platform import PlatformError, _menu_link
 from settlement import _exclusive, _Journal
@@ -34,7 +34,7 @@ def _box(session, sent):
 
 
 def _entries(box, *, sent):
-    grid = re.search(r"""<table\b[^>]*\bid=["']MailGrid["'][^>]*>(.*?)</table>""", box.html, re.I | re.S)
+    grid = re.search(r"""<table\b[^>]*\bid=["']MailGrid["'][^>]*>""", box.html, re.I)
     if not grid:
         # A truly empty folder may render no data grid.
         if re.search(r"共有\s*0\s*封邮件", box.text):
@@ -42,8 +42,22 @@ def _entries(box, *, sent):
         raise PlatformError("邮件列表缺少可识别的表格。")
     result = []
     target = "newmail.aspx" if sent else "readmail.aspx"
-    for row in re.findall(r"<tr\b[^>]*>(.*?)</tr>", grid[1], re.I | re.S):
+    # WebForms can put the paging controls in a nested table.
+    table_depth = 1
+    for tag in re.finditer(r"</?table\b[^>]*>", box.html[grid.end():], re.I):
+        table_depth += -1 if tag[0].startswith("</") else 1
+        if not table_depth:
+            break
+    if table_depth:
+        raise PlatformError("邮件列表表格不完整。")
+    table = box.html[grid.end():grid.end()+tag.start()]
+    rows = re.findall(r"<tr\b[^>]*>(.*?)</tr>", table, re.I | re.S)
+    subject_column = None
+    for row in rows:
+        cells = [_Text(c).value() for c in re.findall(r"<t[dh]\b[^>]*>(.*?)</t[dh]>", row, re.I | re.S)]
         if not re.search(r"""\bname\s*=\s*["']d["']""", row, re.I):
+            if "主题" in cells:
+                subject_column = cells.index("主题")
             continue
         links = [urljoin(box.url, unescape(u)) for u in re.findall(r"""\bhref\s*=\s*["']([^"']+)""", row, re.I)]
         links = {u for u in links if urlsplit(u).path.lower().endswith("/" + target)}
@@ -53,16 +67,13 @@ def _entries(box, *, sent):
         ids = parse_qs(urlsplit(url).query).get("id", [])
         if len(ids) != 1 or not ids[0].isdigit():
             raise PlatformError("平台未返回有效邮件编号。")
-        cells = [_Text(c).value() for c in re.findall(r"<td\b[^>]*>(.*?)</td>", row, re.I | re.S)]
         aliases = [c for c in cells if c.lower().endswith("@simtrade")]
+        flag = re.search(r"""src\s*=\s*["'](?:\./)?images/([01])\.gif["']""", row, re.I)
         result.append({"id": ids[0], "url": url, "alias": aliases[0] if len(aliases) == 1 else "",
-                       "unread": bool(re.search(r"""src\s*=\s*["']images/0\.gif["']""", row, re.I))})
+                       "subject": cells[subject_column] if subject_column is not None and subject_column < len(cells) else None,
+                       "unread": flag[1] == "0" if flag else None})
     if len({x["id"] for x in result}) != len(result):
         raise PlatformError("邮件列表含重复编号。")
-    if sent:
-        total = re.search(r"共有\s*(\d+)\s*封邮件", box.text)
-        if total is None or int(total[1]) != len(result):
-            raise PlatformError("发件箱条数未核平，无法排除以前已发送。")
     return result
 
 
@@ -72,6 +83,92 @@ def _mail_fields(page):
         raise PlatformError("无法识别邮件详情页。")
     return {"subject": fields["E0110"], "contract": fields["E0109"], "recipient": fields["E0106"],
             "sender": fields.get("E0104", ""), "body": _Text(fields["tbContent"]).value()}
+
+
+class _PageLinks(HTMLParser):
+    def __init__(self, html):
+        super().__init__()
+        self.links = []
+        self.anchor = None
+        self.feed(html)
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag == "a" and attrs.get("href"):
+            self.anchor = (attrs["href"], [attrs.get("title") or "", attrs.get("aria-label") or ""])
+        if tag == "img" and self.anchor:
+            self.anchor[1].append(attrs.get("alt") or "")
+
+    def handle_data(self, data):
+        if self.anchor:
+            self.anchor[1].append(data)
+
+    def handle_endtag(self, tag):
+        if tag == "a" and self.anchor:
+            self.links.append(self.anchor)
+            self.anchor = None
+
+
+def _next_page(session, page, number):
+    links = _PageLinks(page.html).links
+    for labels in ({"下一页", "下页", "next", "next page", ">", "›"}, {str(number)}):
+        for href, fragments in links:
+            if not labels.intersection(t.strip().lower() for t in fragments):
+                continue
+            event = re.fullmatch(r"""javascript:\s*__doPostBack\(\s*['"]([^'"]+)['"]\s*,\s*['"]([^'"]*)['"]\s*\)\s*;?""",
+                                 href, re.I)
+            if event and event[1] in page.events and re.match(r"^(?:MailGrid(?:\$|:|$)|btnNext(?:Page)?$)", event[1], re.I):
+                return session.post(page, event[1], argument=event[2])
+            target = urlsplit(urljoin(page.url, href))
+            current = urlsplit(page.url)
+            if ((target.scheme, target.netloc, target.path) == (current.scheme, current.netloc, current.path)
+                    and any(k.lower() in {"page", "pageindex", "pageno", "pagenum"} for k in parse_qs(target.query))):
+                return session.get(target.geturl())
+    for control in page.submit_controls:
+        if control.lower() in {"btnnext", "btnnextpage"}:
+            return session.post(page, control)
+    raise PlatformError("邮件总数超过当前列表，未找到可核对的下一页入口。")
+
+
+def _mailbox_entries(session, sent):
+    page = _box(session, sent)
+    total = re.search(r"共有\s*(\d+)\s*封邮件", page.text)
+    if not total:
+        raise PlatformError("邮件列表未显示总封数，请刷新邮箱后重试。")
+    expected = int(total[1])
+    found = {}
+    number = 1
+    while True:
+        batch = _entries(page, sent=sent)
+        if any(entry["id"] in found for entry in batch):
+            raise PlatformError("翻页时邮件列表发生变化，请刷新邮箱后重试。")
+        found.update((e["id"], e) for e in batch)
+        if len(found) == expected:
+            return list(found.values())
+        if not batch or len(found) > expected:
+            raise PlatformError("邮箱总封数与列表不一致，请刷新邮箱后重试。")
+        number += 1
+        page = _next_page(session, page, number)
+
+
+def read_all_unread(session):
+    """Open only unread mail, then verify against a fresh scan of the mailbox."""
+    opened = set()
+    with session.lock:
+        while True:
+            entries = _mailbox_entries(session, False)
+            if any(e["unread"] is None for e in entries):
+                raise PlatformError("出现无法识别的邮件状态，请核对收件箱图标。")
+            unread = [e for e in entries if e["unread"]]
+            if not unread:
+                return len(opened)
+            if any(e["id"] in opened for e in unread):
+                raise PlatformError("打开邮件后学校仍显示未读，请核对收件箱。")
+            for entry in unread:
+                page = session.get(entry["url"])
+                _mail_fields(page)
+                session.post(page, "btnCancel")
+                opened.add(entry["id"])
 
 
 def read_inbox(session, limit=20):
@@ -89,6 +186,134 @@ def read_inbox(session, limit=20):
             session.post(page, "btnCancel")
             messages.append(dict(message, id=entry["id"], was_unread=entry["unread"]))
         return messages
+
+
+def prepare_promotion_mail(recipients, subject, body):
+    if isinstance(recipients, str):
+        recipients = re.findall(r"[^\s,;，；、]+", recipients)
+    if not isinstance(recipients, (list, tuple)) or not recipients:
+        raise ValueError("请填写收件人的完整站内邮箱。")
+    if not isinstance(subject, str) or not subject.strip() or any(ord(c) < 32 for c in subject):
+        raise ValueError("请填写单行邮件主题。")
+    subject = subject.strip()
+    if len(subject.encode("utf-16-le")) > 160:
+        raise ValueError("邮件主题超过学校的 80 字符限制。")
+    if not isinstance(body, str) or not body.strip():
+        raise ValueError("请填写推销或公司介绍正文。")
+    body = body.replace("\r\n", "\n").replace("\r", "\n").strip()
+    targets = {}
+    for raw in recipients:
+        if not isinstance(raw, str) or not re.fullmatch(r"[a-zA-Z0-9._-]+@simtrade", raw.strip(), re.I | re.ASCII):
+            raise ValueError("收件人须为完整的站内邮箱，如 student12@simtrade。")
+        target = raw.strip().lower()
+        targets[target] = {"target": target, "subject": subject, "body": body}
+    return list(targets.values())
+
+
+def _lookup_promotion(session, item):
+    body = " ".join(item["body"].split())
+    for entry in _mailbox_entries(session, True):
+        if entry["alias"] and entry["alias"].lower() != item["target"]:
+            continue
+        # The school abbreviates long subjects in the grid; the detail is authoritative.
+        listed = entry["subject"]
+        if listed and listed != item["subject"] and not listed.endswith(("...", "…")):
+            continue
+        message = _mail_fields(session.get(entry["url"]))
+        if (message["recipient"].strip().lower() == item["target"] and not message["contract"].strip()
+                and message["subject"] == item["subject"] and " ".join(message["body"].split()) == body):
+            return "发件箱已核对，邮件编号 " + entry["id"]
+    return None
+
+
+def lookup_promotion_mail(session, item):
+    with session.lock:
+        return _lookup_promotion(session, item)
+
+
+class MailRejected(PlatformError):
+    """The school explicitly rejected the send, and the sent folder has no matching mail."""
+
+
+class MailDeliveryUnconfirmed(PlatformError):
+    """Submission started but the sent folder did not establish its outcome."""
+
+
+_MAIL_REJECTION = re.compile(
+    r"(?:收件人|收信人|接收人|邮件地址|邮箱|用户|账号|帐号).{0,100}?"
+    r"(?:不存在|无效|未注册|不正确|有误|错误|不能为空)|"
+    r"(?:找不到|未找到|无此)(?:该|此)?(?:收件人|收信人|邮件地址|邮箱|用户|账号|帐号)|"
+    r"(?:发送失败|投递失败|已拒收|拒绝接收|拒绝投递|禁止发送)|"
+    r"(?:unknown recipient|invalid (?:recipient|email address)|no such (?:user|mailbox))",
+    re.I)
+
+
+def _explicit_mail_rejection(message):
+    for clause in re.split(r"[，,；;。！？!?]", message):
+        if _MAIL_REJECTION.search(clause) and not re.search(r"是否|可能|或许|如果|若|不确定", clause):
+            return True
+    return False
+
+
+def _mail_notices(page):
+    """Extract the server's response without treating form validation scripts or mail subjects as receipts."""
+    notices = []
+    encoded = re.findall(r"(?:^|&)errmsg=([^&]+)", urlsplit(page.url).query, re.I)
+    for script in page.scripts:
+        # Compose and mailbox pages include many alerts inside button handlers.
+        if re.search(r"\b(?:function\b|(?:if|switch)\s*\()", script):
+            continue
+        notices.extend(m[2] for m in re.finditer(r"""\balert\s*\(\s*(["'])([^\r\n]*?)\1\s*\)""", script, re.I))
+        encoded.extend(re.findall(r"""[?&]errmsg=([^'"&\s)]+)""", unescape(script), re.I))
+    for raw in encoded:
+        raw = re.sub(r"%u([0-9a-fA-F]{4})", lambda m: chr(int(m[1], 16)), raw, flags=re.I)
+        raw = raw.encode("utf-16-le", errors="surrogatepass").decode("utf-16-le", errors="replace")
+        octets = unquote_to_bytes(raw.replace("+", " "))
+        try:
+            notices.append(octets.decode("utf8"))
+        except UnicodeDecodeError:
+            notices.append(octets.decode("gb18030", errors="replace"))
+    for tag in re.finditer(r"""<(span|div|label)\b[^>]*\bid=["'](?:lblError(?:Message)?|lblErrMsg|errMsg|valSummary)["'][^>]*>(.*?)</\1>""",
+                           page.html, re.I | re.S):
+        notices.append(_Text(tag[2]).value())
+    # Some school error pages display just the notice and a return button.
+    if not notices and not page.form_action and not page.scripts and "MailGrid" not in page.html:
+        if _MAIL_REJECTION.search(page.text) and len(page.text) <= 220:
+            notices.append(page.text)
+    cleaned = [" ".join(msg.split())[:220] for msg in notices if msg.strip()]
+    return list(dict.fromkeys(cleaned))
+
+
+def send_promotion_mail(session, item, *, before_submit=lambda: None):
+    item, = prepare_promotion_mail([item["target"]], item["subject"], item["body"])
+    with session.lock:
+        existing = _lookup_promotion(session, item)
+        if existing:
+            return existing
+        form = session.post(_box(session, True), "btnCreate")
+        if not {"E0106", "E0110", "E0109", "tbContent"} <= form.fields.keys() or "btnSend" not in form.events:
+            raise PlatformError("写信表单缺少收件人、主题、合同号或发送按钮。")
+        content = "<p>" + escape(item["body"]).replace("\n", "<br>") + "</p>"
+        fields = {"E0106": item["target"], "E0110": item["subject"], "E0109": "", "tbContent": content}
+        before_submit()
+        notices = []
+        try:
+            response = session.post(form, "btnSend", fields)
+        except (OSError, PlatformError) as exc:
+            detail = f"未取得发送回执（{exc}）。"
+        else:
+            notices = _mail_notices(response)
+            detail = "学校回执：" + " / ".join(notices) + "。" if notices else ""
+        try:
+            verified = _lookup_promotion(session, item)
+        except (OSError, PlatformError) as exc:
+            raise MailDeliveryUnconfirmed(f"投递结果待核对。{detail}发件箱核对失败：{exc}") from exc
+        if verified:
+            return verified
+        rejected = next((notice for notice in notices if _explicit_mail_rejection(notice)), None)
+        if rejected:
+            raise MailRejected("学校明确拒收，发件箱未见该邮件。学校回执：" + rejected)
+        raise MailDeliveryUnconfirmed("投递结果待核对。"+detail+"发件箱尚未找到该邮件。")
 
 
 def _compose(case):
@@ -111,10 +336,9 @@ def _compose(case):
 
 
 def _find_sent(session, ct, alias, subject, content):
-    box = _box(session, True)
     matches = []
     expected = " ".join(_Text(content).value().split())
-    for entry in _entries(box, sent=True):
+    for entry in _mailbox_entries(session, True):
         if entry["alias"] and entry["alias"].lower() != alias.lower():
             continue
         message = _mail_fields(session.get(entry["url"]))
